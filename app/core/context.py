@@ -1,7 +1,7 @@
 """RequestContext: who is calling, in which tenant, with which permissions.
 
 Built by `get_request_context` in pipeline order:
-tenant (from host) -> JWT -> tid == tenant -> active membership + permissions (cached).
+tenant (from workspace path) -> JWT -> tid == tenant -> active membership + permissions (cached).
 Services receive the context and re-check permissions themselves; the AI layer and
 workers build a RequestContext and call the same services.
 """
@@ -78,7 +78,7 @@ async def get_request_context(
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise Unauthorized()
     claims = decode_access_token(credentials.credentials)
-    # A token minted for tenant A must never work on tenant B's host.
+    # A token minted for tenant A must never work on tenant B's workspace path.
     if claims.tenant_id != tenant.id:
         raise Unauthorized(code="auth.tenant_mismatch")
 

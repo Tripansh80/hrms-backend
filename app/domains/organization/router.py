@@ -24,6 +24,28 @@ from app.domains.organization.schemas import (
 router = APIRouter(tags=["organization"])
 
 
+@router.get("/organization/setup")
+async def get_organization_setup(
+    ctx: RequestContext = Depends(get_request_context), db: AsyncSession = Depends(get_db)
+) -> dict:
+    """Bootstrap the simple organization screen using existing permission scopes."""
+    from app.core.config import get_settings
+
+    ctx.require("employees.read")
+    department_items = await service.departments(db, ctx) if ctx.can("tenant.read") else []
+    teams_enabled = get_settings().feature_teams and ctx.can("teams.read")
+    team_items = await service.teams(db, ctx) if teams_enabled else []
+    return {
+        "departments": department_items,
+        "teams": team_items,
+        "teams_enabled": teams_enabled,
+        "can_create_people": ctx.can("employees.create"),
+        "can_update_people": ctx.can("employees.update"),
+        "can_manage_departments": ctx.can("departments.manage"),
+        "can_manage_teams": teams_enabled and ctx.can("teams.manage"),
+    }
+
+
 @router.get("/teams")
 async def get_teams(
     ctx: RequestContext = Depends(get_request_context), db: AsyncSession = Depends(get_db)

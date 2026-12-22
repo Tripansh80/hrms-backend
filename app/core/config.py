@@ -1,4 +1,4 @@
-"""Application settings. Every secret comes from the environment; the app refuses to start without them."""
+"""Application settings loaded from the environment and backend .env file."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -43,15 +43,19 @@ class Settings(BaseSettings):
     access_token_ttl_seconds: int = 15 * 60
     refresh_token_ttl_days: int = 14
 
-    # acme.<base_domain> -> tenant "acme"; the bare base_domain is the public/root site.
+    # Public frontend hostname; legacy host-based API clients also use this base.
     base_domain: str
+    # Full frontend origin, e.g. https://hrapilot.anshreesolution.tech (for email links).
+    frontend_url: str | None = None
     cors_origins: list[str] = []
 
     s3_endpoint_url: str | None = None
     s3_region: str = "us-east-1"
-    s3_bucket: str
-    s3_access_key: SecretStr
-    s3_secret_key: SecretStr
+    # S3 is not currently used by the application, so these remain optional
+    # until object storage is enabled.
+    s3_bucket: str | None = None
+    s3_access_key: SecretStr | None = None
+    s3_secret_key: SecretStr | None = None
 
     llm_provider: str = "anthropic"
     llm_model: str = "claude-sonnet-5-5"

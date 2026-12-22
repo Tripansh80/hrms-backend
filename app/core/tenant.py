@@ -1,10 +1,12 @@
-"""Host -> tenant resolution.
+"""Resolve the workspace selected by the API path.
 
-The tenant comes ONLY from the Host header (acme.<base_domain> -> "acme", or a custom domain).
-tenant_id in a body, query string or header is ignored.
+New clients use /workspaces/{workspace_slug}/... . Legacy host-based API
+requests remain supported during rollout. Headers and request bodies never
+select a tenant; authentication still verifies the token's tenant membership.
 """
 
 import json
+import re
 import uuid
 from dataclasses import asdict, dataclass
 
@@ -16,6 +18,45 @@ from app.core.errors import AppError, NotFound
 from app.core.redis import get_redis, tenant_slug_key
 
 TENANT_CACHE_TTL_SECONDS = 60
+
+# Keep in sync with the frontend's RESERVED_WORKSPACE_SLUGS.
+RESERVED_WORKSPACE_SLUGS = {
+    "www",
+    "api",
+    "app",
+    "admin",
+    "mail",
+    "static",
+    "assets",
+    "status",
+    "docs",
+    "site",
+    "tenant",
+    "platform",
+    "signup",
+    "pricing",
+    "find-workspace",
+    "org-poc",
+    "login",
+    "logout",
+    "health",
+    "ready",
+    "_next",
+    "_not-found",
+}
+
+
+def valid_workspace_slug(slug: str) -> bool:
+    return (
+        bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", slug))
+        and slug not in RESERVED_WORKSPACE_SLUGS
+    )
+
+
+def validate_workspace_path(workspace_slug: str) -> None:
+    """Declare the scoped route parameter for OpenAPI and reject invalid names."""
+    if not valid_workspace_slug(workspace_slug):
+        raise NotFound(code="tenant.not_found")
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,9 +115,12 @@ async def _lookup(target: HostTarget) -> TenantContext | None:
 
 
 async def resolve_host(host: str) -> TenantContext:
-    target = parse_host(host, get_settings().base_domain)
+    return await resolve_target(parse_host(host, get_settings().base_domain))
+
+
+async def resolve_target(target: HostTarget) -> TenantContext:
     if target.is_root:
-        raise NotFound("This endpoint is only available on a workspace domain", code="tenant.required")
+        raise NotFound("This endpoint requires a workspace", code="tenant.required")
 
     if get_settings().redis_enabled:
         redis = get_redis()
@@ -103,12 +147,22 @@ async def get_tenant(request: Request) -> TenantContext:
     """FastAPI dependency. Cached on request.state so it resolves once per request."""
     tenant: TenantContext | None = getattr(request.state, "tenant", None)
     if tenant is None:
-        tenant = await resolve_host(request.headers.get("host", ""))
+        slug = request.path_params.get("workspace_slug")
+        if slug is not None:
+            if not valid_workspace_slug(slug):
+                raise NotFound(code="tenant.not_found")
+            tenant = await resolve_target(HostTarget(slug=slug))
+        else:
+            tenant = await resolve_host(request.headers.get("host", ""))
         request.state.tenant = tenant
     return tenant
 
 
-def require_root_domain(request: Request) -> None:
-    """Signup and platform-admin endpoints live on the bare base domain only."""
-    if not parse_host(request.headers.get("host", ""), get_settings().base_domain).is_root:
+def require_public_route(request: Request) -> None:
+    """Signup/platform operations are public API paths, never workspace paths.
+
+    The upstream Host may be an API subdomain or VPS IP; it no longer has to
+    match the frontend domain. Browser-supplied tenant headers are ignored.
+    """
+    if "workspace_slug" in request.path_params:
         raise NotFound()

@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from urllib.parse import urlencode
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,8 +47,9 @@ async def queue_invitation(
     """Write an invitation email to the transactional notification outbox."""
     settings = get_settings()
     scheme = "http" if settings.env == "dev" else "https"
-    port = ":8000" if settings.env == "dev" else ""
-    invite_url = f"{scheme}://{tenant_slug}.{settings.base_domain}{port}/accept-invite?token={token}"
+    port = ":3000" if settings.env == "dev" else ""
+    origin = (settings.frontend_url or f"{scheme}://{settings.base_domain}{port}").rstrip("/")
+    invite_url = f"{origin}/{tenant_slug}/accept-invite?{urlencode({'token': token})}"
     payload = {"name": full_name, "invite_url": invite_url}
     await db.execute(
         text("""INSERT INTO notifications(tenant_id,user_id,channel,type,template,payload_json,dedupe_key)

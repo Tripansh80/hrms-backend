@@ -4,7 +4,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import health
@@ -13,14 +13,15 @@ from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core.redis import close_redis
+from app.core.tenant import validate_workspace_path
 from app.db.session import dispose_engines
 from app.domains.ai.router import router as ai_router
 from app.domains.attendance.router import router as attendance_router
 from app.domains.audit.router import router as audit_router
 from app.domains.auth.router import router as auth_router
-from app.domains.documents.router import router as documents_router
-from app.domains.directory.router import router as directory_router
 from app.domains.dashboards.router import router as dashboards_router
+from app.domains.directory.router import router as directory_router
+from app.domains.documents.router import router as documents_router
 from app.domains.employees.router import router as employees_router
 from app.domains.imports.router import router as imports_router
 from app.domains.leave.router import router as leave_router
@@ -32,9 +33,9 @@ from app.domains.recruitment.router import router as recruitment_router
 from app.domains.reports.router import router as reports_router
 from app.domains.subscriptions.router import pricing_router
 from app.domains.subscriptions.router import router as subscriptions_router
+from app.domains.tasks.router import router as tasks_router
 from app.domains.tenants.router import memberships_router
 from app.domains.tenants.router import router as tenants_router
-from app.domains.tasks.router import router as tasks_router
 from app.domains.workflows.router import router as workflows_router
 
 DOMAIN_ROUTERS = [
@@ -82,11 +83,11 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
 
-    # CORS: explicit origins + any https://<tenant>.<base_domain>. Never "*" with credentials.
+    # Frontend workspace paths all share one origin. Explicit dev origins are allowed too.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        allow_origin_regex=rf"https://([a-z0-9-]+\.)?{re.escape(settings.base_domain)}",
+        allow_origin_regex=rf"https://(?:www\.)?{re.escape(settings.base_domain)}",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -97,6 +98,9 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     for router in DOMAIN_ROUTERS:
         app.include_router(router)
+        app.include_router(
+            router, prefix="/workspaces/{workspace_slug}", dependencies=[Depends(validate_workspace_path)]
+        )
     return app
 
 

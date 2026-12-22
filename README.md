@@ -26,8 +26,8 @@ Rules:
 
 ## Tenant isolation in the request pipeline
 
-1. `core/tenant.py` reads the tenant from the `Host` header and calls `resolve_tenant()`. The result is cached in Redis for 60 s.
-2. `core/context.py` verifies the JWT, then checks that the token's `tid` equals the host's tenant (otherwise 401). It then loads the active membership and permissions, cached for 5 min.
+1. `core/tenant.py` reads the tenant slug from `/workspaces/{workspace_slug}/...` and calls `resolve_tenant()`. The result is cached in Redis for 60 s.
+2. `core/context.py` verifies the JWT, then checks that the token's `tid` equals the path's tenant (otherwise 401). It then loads the active membership and permissions, cached for 5 min.
 3. `db/session.py` runs `set_config('app.tenant_id', …, true)` at the start of every transaction, so RLS is always on. A session with no tenant sees no rows.
 
 ## Run with Docker (recommended)
@@ -67,3 +67,29 @@ ruff check . && ruff format --check . && mypy app
 | `hrms_admin` | `hrms_platform` (BYPASSRLS) | signup, platform admin, cross-tenant jobs (`PLATFORM_DATABASE_URL`) |
 
 The API must never connect as the table owner, because RLS does not apply to the owner.
+
+## Path-based frontend deployment
+
+The frontend at `https://hrapilot.anshreesolution.tech` serves workspace pages
+such as `/acme/login`. It proxies `/api/workspaces/acme/auth/login` to this
+backend's `/workspaces/acme/auth/login`. No tenant DNS records are needed.
+The backend receives its real API hostname; it ignores `X-Tenant-Slug` when
+selecting a workspace. Token tenant checks, membership checks, and RLS remain
+required for every authenticated request.
+
+Set `FRONTEND_URL=https://hrapilot.anshreesolution.tech` for invitation URLs and
+`BASE_DOMAIN=hrapilot.anshreesolution.tech` for the public origin. Locally, use
+`FRONTEND_URL=http://localhost:3000`. The API can be hosted on a separate VPS
+hostname. Its reverse proxy must forward `/workspaces/...` without stripping
+that prefix. Signup and slug availability remain public `/tenants/signup` and
+`/tenants/check-slug` routes.
+
+Refresh cookies use `/workspaces/{workspace_slug}/auth`; the frontend proxy
+maps that cookie path to `/api/workspaces/{workspace_slug}/auth`. Sessions in
+different workspaces can coexist on one frontend domain.
+
+Deploy this backend before the frontend. Unprefixed legacy host-based tenant
+API routes remain available during rollout. Existing frontend sessions require
+a new login, but no database migration is needed. Public frontend route names
+are reserved for new workspace slugs; rename any existing conflicting slug
+before deployment.

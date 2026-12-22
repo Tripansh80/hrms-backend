@@ -564,6 +564,8 @@ async def update_employee(
         scope = (
             await resolve_scope(db, ctx, "employees.update") if ctx.can("employees.update") else DataScope.SELF
         ) or DataScope.SELF
+        if scope is DataScope.SELF and (set(changes) - {"phone"} or role_ids is not None):
+            raise Forbidden("You may only update your phone number", code="employee.self_update_restricted")
         old = (
             (
                 await db.execute(
@@ -625,7 +627,7 @@ async def update_employee(
         if changes.get("manager_id"):
             cycle = await db.scalar(
                 text(
-                    """WITH RECURSIVE chain(id) AS (SELECT :manager::uuid UNION ALL SELECT e.manager_id FROM employees e JOIN chain c ON e.id=c.id WHERE e.tenant_id=:tid AND e.manager_id IS NOT NULL) SELECT EXISTS(SELECT 1 FROM chain WHERE id=:id)"""
+                    """WITH RECURSIVE chain(id) AS (SELECT CAST(:manager AS uuid) UNION SELECT e.manager_id FROM employees e JOIN chain c ON e.id=c.id WHERE e.tenant_id=:tid AND e.deleted_at IS NULL AND e.manager_id IS NOT NULL) SELECT EXISTS(SELECT 1 FROM chain WHERE id=:id)"""
                 ),
                 {"manager": changes["manager_id"], "tid": ctx.tenant_id, "id": employee_id},
             )

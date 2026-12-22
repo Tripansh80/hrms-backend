@@ -16,7 +16,12 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 COOKIE = "hrms_refresh"
 
 
-def _set_cookie(response: Response, value: str) -> None:
+def _cookie_path(request: Request) -> str:
+    slug = request.path_params.get("workspace_slug")
+    return f"/workspaces/{slug}/auth" if slug else "/auth"
+
+
+def _set_cookie(response: Response, value: str, request: Request) -> None:
     from app.core.config import get_settings
 
     response.set_cookie(
@@ -26,7 +31,7 @@ def _set_cookie(response: Response, value: str) -> None:
         httponly=True,
         secure=get_settings().env == "prod",
         samesite="lax",
-        path="/auth",
+        path=_cookie_path(request),
     )
 
 
@@ -44,7 +49,7 @@ async def login(
     access, refresh, _ = await service.login(
         db, tenant, body.email, body.password, ip, request.headers.get("user-agent")
     )
-    _set_cookie(response, refresh)
+    _set_cookie(response, refresh, request)
     return {"access_token": access, "token_type": "bearer", "expires_in": 900}
 
 
@@ -61,7 +66,7 @@ async def refresh(
     access, rotated = await service.rotate_refresh(
         db, tenant, token, request.client.host if request.client else None, request.headers.get("user-agent")
     )
-    _set_cookie(response, rotated)
+    _set_cookie(response, rotated, request)
     return {"access_token": access, "token_type": "bearer", "expires_in": 900}
 
 
@@ -77,29 +82,36 @@ async def logout(
         async with db.begin():
             await db.execute(
                 text(
-                    "UPDATE refresh_tokens SET revoked_at=now() WHERE tenant_id=:tid AND token_hash=:hash AND revoked_at IS NULL"
+                    "UPDATE refresh_tokens SET revoked_at=now() "
+                    "WHERE tenant_id=:tid AND token_hash=:hash AND revoked_at IS NULL"
                 ),
                 {
                     "tid": tenant.id,
                     "hash": __import__("app.core.security", fromlist=["hash_token"]).hash_token(token),
                 },
             )
-    response.delete_cookie(COOKIE, path="/auth", httponly=True, samesite="lax")
+    response.delete_cookie(COOKIE, path=_cookie_path(request), httponly=True, samesite="lax")
+    response.status_code = 204
     return response
 
 
 @router.post("/logout-all", status_code=204)
 async def logout_all(
-    response: Response, ctx: RequestContext = Depends(get_request_context), db: AsyncSession = Depends(get_db)
+    request: Request,
+    response: Response,
+    ctx: RequestContext = Depends(get_request_context),
+    db: AsyncSession = Depends(get_db),
 ) -> Response:
     async with db.begin():
         await db.execute(
             text(
-                "UPDATE refresh_tokens SET revoked_at=now() WHERE tenant_id=:tid AND user_id=:uid AND revoked_at IS NULL"
+                "UPDATE refresh_tokens SET revoked_at=now() "
+                "WHERE tenant_id=:tid AND user_id=:uid AND revoked_at IS NULL"
             ),
             {"tid": ctx.tenant_id, "uid": ctx.user_id},
         )
-    response.delete_cookie(COOKIE, path="/auth", httponly=True, samesite="lax")
+    response.delete_cookie(COOKIE, path=_cookie_path(request), httponly=True, samesite="lax")
+    response.status_code = 204
     return response
 
 

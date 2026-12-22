@@ -1,6 +1,5 @@
 """Public tenant signup and workspace lookup endpoints."""
 
-import re
 import uuid
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -10,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.context import RequestContext, get_request_context
 from app.core.errors import ValidationFailed
 from app.core.ratelimit import hit
-from app.core.tenant import require_root_domain
+from app.core.tenant import RESERVED_WORKSPACE_SLUGS, require_public_route, valid_workspace_slug
 from app.db.session import get_db, get_platform_db
 from app.domains.auth.schemas import SignupRequest
 from app.domains.auth.service import signup
@@ -19,13 +18,13 @@ from app.domains.tenants.schemas import InviteMember, MembershipUpdate, TenantUp
 
 router = APIRouter(prefix="/tenants", tags=["tenants"])
 memberships_router = APIRouter(prefix="/memberships", tags=["memberships"])
-RESERVED = {"www", "api", "app", "admin", "mail", "static", "assets", "status", "docs"}
+RESERVED = RESERVED_WORKSPACE_SLUGS
 
 
 @router.get("/check-slug")
 async def check_slug(slug: str, request: Request, db: AsyncSession = Depends(get_platform_db)) -> dict:
-    require_root_domain(request)
-    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", slug) or slug in RESERVED:
+    require_public_route(request)
+    if not valid_workspace_slug(slug):
         return {"available": False}
     exists = await db.scalar(
         text("SELECT EXISTS(SELECT 1 FROM tenants WHERE slug=:slug AND deleted_at IS NULL)"), {"slug": slug}
@@ -35,7 +34,7 @@ async def check_slug(slug: str, request: Request, db: AsyncSession = Depends(get
 
 @router.post("/signup", status_code=201)
 async def tenant_signup(body: SignupRequest, request: Request) -> dict:
-    require_root_domain(request)
+    require_public_route(request)
     if body.slug in RESERVED:
         raise ValidationFailed("This workspace address is reserved", code="tenant.slug_reserved")
     ip = request.client.host if request.client else "unknown"

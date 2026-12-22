@@ -6,12 +6,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context import RequestContext
 from app.core.errors import Forbidden, NotFound
-from app.core.permissions import DataScope, resolve_scope
+from app.core.permissions import DataScope, resolve_scope, scope_filter
 
 
 async def _can_manage_employee(db: AsyncSession, ctx: RequestContext, employee_id: uuid.UUID) -> bool:
-    if ctx.can("tenant.update") or ctx.can("employees.update"):
+    if ctx.can("tenant.update"):
         return True
+    if ctx.can("employees.update"):
+        scope = await resolve_scope(db, ctx, "employees.update")
+        if scope is not None and scope is not DataScope.SELF:
+            allowed = await db.scalar(
+                text("SELECT EXISTS(SELECT 1 FROM employees e WHERE e.tenant_id=:tid "
+                     "AND e.id=:eid AND e.deleted_at IS NULL AND (" + scope_filter(scope) + "))"),
+                {"tid": ctx.tenant_id, "uid": ctx.user_id, "eid": employee_id},
+            )
+            if allowed:
+                return True
     return bool(await db.scalar(
         text("""SELECT EXISTS(
                     SELECT 1 FROM departments d
