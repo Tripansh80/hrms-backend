@@ -428,13 +428,14 @@ async def department_employees(
                 {"tid": ctx.tenant_id},
             )
         ).mappings().all()
-    return {"assigned": [dict(row) for row in assigned], "available": [dict(row) for row in available]}
+    return {"assigned": [dict(row) for row in assigned], "available": [dict(row) for row in available],
+            "can_manage_members": True}
 
 
 async def assign_department_employee(
     db: AsyncSession, ctx: RequestContext, department_id: uuid.UUID, employee_id: uuid.UUID
 ) -> dict:
-    ctx.require("employees.update")
+    ctx.require("employees.read")
     async with db.begin():
         await _can_manage_department(db, ctx, department_id, require_update=True)
         employee = (
@@ -464,7 +465,7 @@ async def assign_department_employee(
 async def remove_department_employee(
     db: AsyncSession, ctx: RequestContext, department_id: uuid.UUID, employee_id: uuid.UUID
 ) -> None:
-    ctx.require("employees.update")
+    ctx.require("employees.read")
     async with db.begin():
         await _can_manage_department(db, ctx, department_id, require_update=True)
         result = await db.execute(

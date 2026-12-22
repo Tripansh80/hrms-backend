@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.context import RequestContext
 from app.core.errors import NotFound
+from app.core.permissions import DataScope, resolve_scope, scope_filter
 
 _PUBLIC_COLUMNS = """e.id,e.employee_no,e.first_name,e.last_name,e.designation,e.email AS work_email,
     d.name AS department_name,t.name AS team_name,e.manager_id,
@@ -71,6 +72,12 @@ async def org_chart(db: AsyncSession, ctx: RequestContext, focus_id: uuid.UUID |
                 ),
                 {"tid": ctx.tenant_id, "uid": ctx.user_id},
             )
+        if focus_id is None:
+            focus_id = await db.scalar(
+                text("SELECT id FROM employees WHERE tenant_id=:tid AND deleted_at IS NULL "
+                     "AND status <> 'exited' ORDER BY CASE WHEN manager_id IS NULL THEN 0 ELSE 1 END,id LIMIT 1"),
+                {"tid": ctx.tenant_id},
+            )
         focus = (
             await db.execute(
                 text(
@@ -88,6 +95,14 @@ async def org_chart(db: AsyncSession, ctx: RequestContext, focus_id: uuid.UUID |
         ).mappings().first()
         if focus is None:
             raise NotFound("Employee not found", code="employee.not_found")
+        can_view_profile = False
+        if ctx.can("employees.read"):
+            scope = await resolve_scope(db, ctx, "employees.read") or DataScope.SELF
+            can_view_profile = bool(await db.scalar(
+                text("SELECT EXISTS(SELECT 1 FROM employees e WHERE e.tenant_id=:tid AND e.id=:focus "
+                     "AND e.deleted_at IS NULL AND (" + scope_filter(scope) + "))"),
+                {"tid": ctx.tenant_id, "uid": ctx.user_id, "focus": focus_id},
+            ))
         chain = (
             await db.execute(
                 text(
@@ -122,7 +137,7 @@ async def org_chart(db: AsyncSession, ctx: RequestContext, focus_id: uuid.UUID |
         ).mappings().all()
     return {
         "chain": [dict(row) for row in chain],
-        "focus": dict(focus),
+        "focus": {**dict(focus), "can_view_profile": can_view_profile},
         "reports": [dict(row) for row in reports],
     }
 
@@ -141,7 +156,7 @@ async def department_tree(db: AsyncSession, ctx: RequestContext) -> list[dict]:
                     """SELECT d.id,d.name,d.parent_id,d.manager_id,
                               CONCAT_WS(' ',e.first_name,e.last_name) AS head_name,
                               count(emp.id) FILTER (WHERE emp.deleted_at IS NULL
-                                AND emp.status <> 'exited') AS active_headcount
+                                AND emp.status = 'active') AS active_headcount
                        FROM departments d
                        LEFT JOIN employees e ON e.tenant_id=d.tenant_id AND e.id=d.manager_id
                          AND e.deleted_at IS NULL

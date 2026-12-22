@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.context import RequestContext
 from app.core.errors import Conflict, FeatureDisabled, Forbidden, NotFound, PlanLimitReached, ValidationFailed
 from app.core.permissions import DataScope, resolve_scope, scope_filter
-from app.core.security import generate_opaque_token, hash_password, hash_token
+from app.core.security import generate_opaque_token, hash_token
 from app.domains.notifications import service as notification_service
 
 _FIELDS = {
@@ -339,16 +339,8 @@ async def transfer_employee(
 
 async def create_employee(db: AsyncSession, ctx: RequestContext, data: dict) -> dict:
     ctx.require("employees.create")
-    invitations_enabled = get_settings().feature_employee_invitations
-    data.pop("send_invitation", False)
+    send_invitation = data.pop("send_invitation", False)
     role_ids = list(dict.fromkeys(data.pop("role_ids", [])))
-    if invitations_enabled and role_ids:
-        raise ValidationFailed(
-            "Role assignment requires sending an employee invitation",
-            code="employee.invitation_required",
-        )
-    if invitations_enabled:
-        role_ids = []
     if role_ids:
         ctx.require("roles.manage")
     async with db.begin():
@@ -372,14 +364,14 @@ async def create_employee(db: AsyncSession, ctx: RequestContext, data: dict) -> 
 
         user_id = None
         invitation_token = None
-        if not invitations_enabled and not role_ids:
+        if send_invitation and not role_ids:
             employee_role = await db.scalar(
                 text("SELECT id FROM roles WHERE tenant_id IS NULL AND name='Employee'")
             )
             if employee_role is None:
                 raise NotFound("Employee role not found", code="role.employee_not_found")
             role_ids = [employee_role]
-        if not invitations_enabled and role_ids:
+        if role_ids:
             role_rows = (
                 (
                     await db.execute(
@@ -412,19 +404,11 @@ async def create_employee(db: AsyncSession, ctx: RequestContext, data: dict) -> 
                 )
 
             user_id = await db.scalar(
-                text("""INSERT INTO users(email,full_name,password_hash,is_active,email_verified_at)
-                  VALUES (:email,:name,:password,true,now())
+                text("""INSERT INTO users(email,full_name) VALUES (:email,:name)
                   ON CONFLICT(email) DO UPDATE SET
-                    full_name=coalesce(users.full_name,EXCLUDED.full_name),
-                    password_hash=coalesce(users.password_hash,EXCLUDED.password_hash),
-                    is_active=coalesce(users.is_active,true),
-                    email_verified_at=coalesce(users.email_verified_at,now())
+                    full_name=coalesce(users.full_name,EXCLUDED.full_name)
                   RETURNING id"""),
-                {
-                    "email": data["email"],
-                    "name": f"{data['first_name']} {data['last_name']}".strip(),
-                    "password": hash_password("Testing@1234"),
-                },
+                {"email": data["email"], "name": f"{data['first_name']} {data['last_name']}".strip()},
             )
             if user_id == ctx.user_id:
                 raise Forbidden("You cannot change your own roles", code="role.self_change")
@@ -439,11 +423,26 @@ async def create_employee(db: AsyncSession, ctx: RequestContext, data: dict) -> 
             if membership is None or membership in {"removed", "invited"}:
                 await db.execute(
                     text("""INSERT INTO tenant_memberships(tenant_id,user_id,status,invited_by)
-                      VALUES (:tid,:uid,'active',:actor) ON CONFLICT(tenant_id,user_id)
-                      DO UPDATE SET status='active',invited_by=:actor,joined_at=COALESCE(tenant_memberships.joined_at,now())"""),
+                      VALUES (:tid,:uid,'invited',:actor) ON CONFLICT(tenant_id,user_id)
+                      DO UPDATE SET status='invited',invited_by=:actor"""),
                     {"tid": ctx.tenant_id, "uid": user_id, "actor": ctx.user_id},
                 )
-                membership = "active"
+                membership = "invited"
+                invitation_token = generate_opaque_token()
+                await db.execute(
+                    text("UPDATE auth_tokens SET used_at=now() WHERE tenant_id=:tid AND user_id=:uid AND purpose='invitation' AND used_at IS NULL"),
+                    {"tid": ctx.tenant_id, "uid": user_id},
+                )
+                await db.execute(
+                    text("""INSERT INTO auth_tokens(user_id,tenant_id,purpose,token_hash,expires_at)
+                      VALUES (:uid,:tid,'invitation',:hash,now()+interval '7 days')"""),
+                    {"tid": ctx.tenant_id, "uid": user_id, "hash": hash_token(invitation_token)},
+                )
+                slug = await db.scalar(text("SELECT slug FROM tenants WHERE id=:tid"), {"tid": ctx.tenant_id})
+                await notification_service.queue_invitation(
+                    db, ctx.tenant_id, user_id, slug,
+                    f"{data['first_name']} {data['last_name']}".strip(), invitation_token,
+                )
             await db.execute(
                 text("DELETE FROM user_roles WHERE tenant_id=:tid AND user_id=:uid"),
                 {"tid": ctx.tenant_id, "uid": user_id},
@@ -518,7 +517,7 @@ async def create_employee(db: AsyncSession, ctx: RequestContext, data: dict) -> 
             )
         }
         response["roles_assigned"] = bool(role_ids)
-        response["invitation_status"] = "active" if row["user_id"] else "not_invited"
+        response["invitation_status"] = membership if user_id else "not_invited"
         if invitation_token and get_settings().env != "prod":
             response["invitation_token"] = invitation_token
     return response
@@ -807,8 +806,8 @@ async def invite_employee(db: AsyncSession, ctx: RequestContext, employee_id: uu
         employee = (
             (
                 await db.execute(
-                    text("""SELECT id,user_id,email,first_name,last_name FROM employees
-          WHERE tenant_id=:tid AND id=:id AND deleted_at IS NULL AND (""" + scope_filter(scope) + """) FOR UPDATE"""),
+                    text("""SELECT e.id,e.user_id,e.email,e.first_name,e.last_name FROM employees e
+          WHERE e.tenant_id=:tid AND e.id=:id AND e.deleted_at IS NULL AND (""" + scope_filter(scope) + """) FOR UPDATE"""),
                     {"tid": ctx.tenant_id, "id": employee_id, "uid": ctx.user_id},
                 )
             )

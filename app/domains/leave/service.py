@@ -82,12 +82,16 @@ async def update_leave_type(
         params["rules"] = json.dumps(rules)
     assignments.append("updated_at=now()")
     row = (
-        await db.execute(
-            text(f"""UPDATE leave_types SET {", ".join(assignments)}
+        (
+            await db.execute(
+                text(f"""UPDATE leave_types SET {", ".join(assignments)}
                      WHERE tenant_id=:tid AND id=:lid RETURNING *"""),  # noqa: S608
-            params,
+                params,
+            )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     if row is None:
         raise NotFound("Leave type not found", code="leave.type_not_found")
     return dict(row)
@@ -127,10 +131,7 @@ async def list_approvers(db: AsyncSession, ctx: RequestContext) -> list[dict]:
     employee = (
         (
             await db.execute(
-                text(
-                    "SELECT id FROM employees "
-                    "WHERE tenant_id=:tid AND user_id=:uid AND deleted_at IS NULL"
-                ),
+                text("SELECT id FROM employees WHERE tenant_id=:tid AND user_id=:uid AND deleted_at IS NULL"),
                 {"tid": ctx.tenant_id, "uid": ctx.user_id},
             )
         )
@@ -139,40 +140,50 @@ async def list_approvers(db: AsyncSession, ctx: RequestContext) -> list[dict]:
     )
     if employee is None:
         return []
+    return await _eligible_approvers(db, ctx, employee["id"])
+
+
+async def _eligible_approvers(db: AsyncSession, ctx: RequestContext, employee_id: uuid.UUID) -> list[dict]:
+    """Direct reporting manager, department head, HR, then owner; never self."""
     result = await db.execute(
         text("""WITH eligible AS (
-                    SELECT manager.user_id, 'Manager' AS role_name, 1 AS priority
-                    FROM employees subject
-                    JOIN departments d ON d.tenant_id=subject.tenant_id
-                      AND d.id=subject.department_id AND d.deleted_at IS NULL
-                    JOIN employees manager ON manager.tenant_id=d.tenant_id
-                      AND manager.id=d.manager_id AND manager.deleted_at IS NULL
-                    WHERE subject.tenant_id=:tid AND subject.id=:eid
-                    UNION
-                    SELECT ur.user_id, role.name, 2
-                    FROM user_roles ur
-                    JOIN roles role ON role.id=ur.role_id
-                    JOIN role_permissions rp ON rp.role_id=role.id
-                    JOIN permissions permission ON permission.id=rp.permission_id
-                    WHERE ur.tenant_id=:tid
-                      AND permission.code='leave.approve'
-                      AND role.data_scope='all'
-                    UNION
-                    SELECT membership.user_id, 'Company Owner', 3
-                    FROM tenant_memberships membership
-                    WHERE membership.tenant_id=:tid AND membership.status='active'
-                      AND membership.is_owner
-                )
-                SELECT DISTINCT ON (eligible.user_id)
-                       eligible.user_id AS id, u.full_name, u.email, eligible.role_name
-                FROM eligible
-                JOIN users u ON u.id=eligible.user_id
-                JOIN tenant_memberships membership
-                  ON membership.tenant_id=:tid AND membership.user_id=eligible.user_id
-                 AND membership.status='active'
-                WHERE eligible.user_id <> :uid
-                ORDER BY eligible.user_id, eligible.priority"""),
-        {"tid": ctx.tenant_id, "eid": employee["id"], "uid": ctx.user_id},
+            SELECT manager.user_id, 'Reporting manager' AS role_name, 1 AS priority
+            FROM employees subject
+            JOIN employees manager ON manager.tenant_id=subject.tenant_id
+              AND manager.id=subject.manager_id AND manager.deleted_at IS NULL
+              AND manager.status NOT IN ('exited','suspended')
+            WHERE subject.tenant_id=:tid AND subject.id=:eid
+            UNION
+            SELECT manager.user_id, 'Department head', 2
+            FROM employees subject
+            JOIN departments d ON d.tenant_id=subject.tenant_id
+              AND d.id=subject.department_id AND d.deleted_at IS NULL
+            JOIN employees manager ON manager.tenant_id=d.tenant_id
+              AND manager.id=d.manager_id AND manager.deleted_at IS NULL
+              AND manager.status NOT IN ('exited','suspended')
+            WHERE subject.tenant_id=:tid AND subject.id=:eid
+            UNION
+            SELECT ur.user_id, r.name, 3 FROM user_roles ur
+            JOIN roles r ON r.id=ur.role_id
+            JOIN role_permissions rp ON rp.role_id=r.id
+            JOIN permissions p ON p.id=rp.permission_id
+            WHERE ur.tenant_id=:tid AND p.code='leave.approve' AND r.data_scope='all'
+            UNION
+            SELECT user_id, 'Company owner', 4 FROM tenant_memberships
+            WHERE tenant_id=:tid AND status='active' AND is_owner
+        ), permitted AS (
+            SELECT candidate.user_id AS id,u.full_name,u.email,candidate.role_name,candidate.priority,
+                ROW_NUMBER() OVER (PARTITION BY candidate.user_id ORDER BY candidate.priority) AS position
+            FROM eligible candidate
+            JOIN users u ON u.id=candidate.user_id AND u.is_active
+            JOIN tenant_memberships m ON m.tenant_id=:tid AND m.user_id=u.id AND m.status='active'
+            WHERE candidate.user_id <> :uid AND (m.is_owner OR EXISTS (
+                SELECT 1 FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id
+                JOIN permissions p ON p.id=rp.permission_id
+                WHERE ur.tenant_id=:tid AND ur.user_id=u.id AND p.code='leave.approve'))
+        ) SELECT id,full_name,email,role_name FROM permitted
+          WHERE position=1 ORDER BY priority,full_name,id"""),
+        {"tid": ctx.tenant_id, "eid": employee_id, "uid": ctx.user_id},
     )
     return [dict(row) for row in result.mappings().all()]
 
@@ -197,18 +208,22 @@ async def list_balances(
     db: AsyncSession, ctx: RequestContext, employee_id: uuid.UUID | None, year: int | None
 ) -> list[dict]:
     ctx.require("leave.read")
-    employee = None if employee_id is None and await _is_owner(db, ctx) else (
-        await _employee_for_user(db, ctx)
-        if employee_id is None
-        else await _check_employee(db, ctx, employee_id)
+    employee = (
+        None
+        if employee_id is None and await _is_owner(db, ctx)
+        else (
+            await _employee_for_user(db, ctx)
+            if employee_id is None
+            else await _check_employee(db, ctx, employee_id)
+        )
     )
     target_year = year or datetime.now().year
     result = await db.execute(
         text("""SELECT b.employee_id, CONCAT(e.first_name, ' ', e.last_name) AS employee_name,
                        lt.id AS leave_type_id, lt.name, lt.code, lt.unit, lt.is_paid,
-                       COALESCE(b.allocated, 0) AS allocated, COALESCE(b.used, 0) AS used,
+                       COALESCE(b.allocated, (lt.rules_json->>'annual_allocation')::numeric, 0) AS allocated, COALESCE(b.used, 0) AS used,
                        COALESCE(b.pending, 0) AS pending,
-                       COALESCE(b.allocated, 0) - COALESCE(b.used, 0) - COALESCE(b.pending, 0) AS available
+                       COALESCE(b.allocated, (lt.rules_json->>'annual_allocation')::numeric, 0) - COALESCE(b.used, 0) - COALESCE(b.pending, 0) AS available
                 FROM leave_types lt
                 JOIN employees e ON e.tenant_id=lt.tenant_id AND e.deleted_at IS NULL
                 LEFT JOIN leave_balances b ON b.tenant_id=lt.tenant_id AND b.leave_type_id=lt.id
@@ -222,12 +237,23 @@ async def list_balances(
 
 
 async def list_requests(
-    db: AsyncSession, ctx: RequestContext, employee_id: uuid.UUID | None, status: str | None, limit: int
+    db: AsyncSession,
+    ctx: RequestContext,
+    employee_id: uuid.UUID | None,
+    status: str | None,
+    limit: int,
+    approvals_only: bool = False,
 ) -> list[dict]:
     ctx.require("leave.read")
     params = {"tid": ctx.tenant_id, "limit": limit}
     clauses = ["lr.tenant_id=:tid"]
-    if ctx.can("leave.approve") and await _is_owner(db, ctx):
+    if approvals_only:
+        ctx.require("leave.approve")
+        clauses.extend(["lr.status='pending'", "(e.user_id IS NULL OR e.user_id <> :uid)"])
+        params["uid"] = ctx.user_id
+        if not await _is_owner(db, ctx):
+            clauses.append("lr.current_approver_id=:uid")
+    elif ctx.can("leave.approve") and await _is_owner(db, ctx):
         clauses.append("1=1")
     elif ctx.can("leave.approve"):
         clauses.append("(e.user_id=:uid OR lr.current_approver_id=:uid)")
@@ -243,7 +269,7 @@ async def list_requests(
         params["status"] = status
     result = await db.execute(
         text(f"""SELECT lr.*, lt.name AS leave_type_name, lt.code AS leave_type_code,
-                        e.employee_no, e.first_name, e.last_name
+                        e.employee_no, e.first_name, e.last_name, e.user_id AS requester_user_id
                  FROM leave_requests lr
                  JOIN leave_types lt ON lt.tenant_id=lr.tenant_id AND lt.id=lr.leave_type_id
                  JOIN employees e ON e.tenant_id=lr.tenant_id AND e.id=lr.employee_id
@@ -340,110 +366,15 @@ async def create_request(db: AsyncSession, ctx: RequestContext, values: dict) ->
             text("UPDATE leave_balances SET pending=pending+:days, updated_at=now() WHERE id=:id"),
             {"days": days, "id": balance["id"]},
         )
+        eligible = await _eligible_approvers(db, ctx, employee["id"])
         approver = values.get("approver_user_id")
-        eligible_approver = None
-        if approver is not None:
-            eligible_approver = await db.scalar(
-                text("""SELECT 1
-                        FROM (
-                            SELECT manager.user_id
-                            FROM employees subject
-                            JOIN departments d ON d.tenant_id=subject.tenant_id
-                              AND d.id=subject.department_id AND d.deleted_at IS NULL
-                            JOIN employees manager ON manager.tenant_id=d.tenant_id
-                              AND manager.id=d.manager_id AND manager.deleted_at IS NULL
-                            WHERE subject.tenant_id=:tid AND subject.id=:eid
-                            UNION
-                            SELECT ur.user_id
-                            FROM user_roles ur
-                            JOIN roles role ON role.id=ur.role_id
-                            JOIN role_permissions rp ON rp.role_id=role.id
-                            JOIN permissions permission ON permission.id=rp.permission_id
-                            WHERE ur.tenant_id=:tid
-                              AND permission.code='leave.approve'
-                              AND role.data_scope='all'
-                            UNION
-                            SELECT membership.user_id
-                            FROM tenant_memberships membership
-                            WHERE membership.tenant_id=:tid AND membership.status='active'
-                              AND membership.is_owner
-                        ) eligible
-                        JOIN tenant_memberships membership
-                          ON membership.tenant_id=:tid AND membership.user_id=eligible.user_id
-                         AND membership.status='active'
-                        WHERE eligible.user_id=:approver AND eligible.user_id <> :uid"""),
-                {"tid": ctx.tenant_id, "eid": employee["id"], "approver": approver, "uid": ctx.user_id},
+        if approver is not None and not any(person["id"] == approver for person in eligible):
+            raise ValidationFailed(
+                "Select an eligible reporting manager, department head, HR user, or owner",
+                code="leave.invalid_approver",
             )
-            if eligible_approver is None:
-                raise ValidationFailed(
-                    "Selected leave approver is not an eligible manager, HR user, or company owner",
-                    code="leave.invalid_approver",
-                )
         if approver is None:
-            approver = (
-            await db.execute(
-                text("""SELECT manager.user_id FROM employees subject
-                    JOIN departments d
-                      ON d.tenant_id=subject.tenant_id AND d.id=subject.department_id
-                     AND d.deleted_at IS NULL
-                    JOIN employees manager
-                      ON manager.tenant_id=d.tenant_id AND manager.id=d.manager_id
-                     AND manager.deleted_at IS NULL
-                    JOIN tenant_memberships membership
-                      ON membership.tenant_id=d.tenant_id
-                     AND membership.user_id=manager.user_id
-                     AND membership.status='active'
-                    WHERE subject.tenant_id=:tid AND subject.id=:eid
-                      AND manager.user_id IS NOT NULL"""),
-                {"tid": ctx.tenant_id, "eid": employee["id"]},
-            )
-        ).scalar_one_or_none()
-        if approver is None:
-            approver = (
-                await db.execute(
-                    text("""SELECT hr.user_id
-                            FROM employees subject
-                            JOIN employees hr
-                              ON hr.tenant_id=subject.tenant_id
-                             AND hr.department_id=subject.department_id
-                             AND hr.deleted_at IS NULL
-                            JOIN tenant_memberships membership
-                              ON membership.tenant_id=hr.tenant_id
-                             AND membership.user_id=hr.user_id
-                             AND membership.status='active'
-                            JOIN user_roles ur
-                              ON ur.tenant_id=hr.tenant_id AND ur.user_id=hr.user_id
-                            JOIN roles role ON role.id=ur.role_id
-                            JOIN role_permissions rp ON rp.role_id=role.id
-                            JOIN permissions permission ON permission.id=rp.permission_id
-                            WHERE subject.tenant_id=:tid AND subject.id=:eid
-                              AND hr.user_id IS NOT NULL
-                              AND permission.code='leave.approve'
-                              AND role.data_scope IN ('department','all')
-                            ORDER BY CASE WHEN role.name='HR Manager' THEN 0 ELSE 1 END
-                            LIMIT 1"""),
-                    {"tid": ctx.tenant_id, "eid": employee["id"]},
-                )
-            ).scalar_one_or_none()
-        if approver is None:
-            approver = (
-                await db.execute(
-                    text("""SELECT membership.user_id
-                            FROM tenant_memberships membership
-                            JOIN user_roles ur
-                              ON ur.tenant_id=membership.tenant_id
-                             AND ur.user_id=membership.user_id
-                            JOIN roles role ON role.id=ur.role_id
-                            JOIN role_permissions rp ON rp.role_id=role.id
-                            JOIN permissions permission ON permission.id=rp.permission_id
-                            WHERE membership.tenant_id=:tid
-                              AND membership.status='active'
-                              AND membership.is_owner
-                              AND permission.code='leave.approve'
-                            LIMIT 1"""),
-                    {"tid": ctx.tenant_id},
-                )
-            ).scalar_one_or_none()
+            approver = eligible[0]["id"] if eligible else None
         if approver is None:
             raise ValidationFailed(
                 "No leave approver is configured for this workspace",
@@ -512,9 +443,19 @@ async def decide_request(
     ctx.require("leave.approve")
     async with db.begin():
         request = await _get_request(db, ctx, request_id, lock=True)
+        requester = await db.scalar(
+            text("SELECT user_id FROM employees WHERE tenant_id=:tid AND id=:eid"),
+            {"tid": ctx.tenant_id, "eid": request["employee_id"]},
+        )
+        if requester == ctx.user_id:
+            raise Forbidden("You cannot approve your own leave", code="leave.self_approval")
         if request["status"] != "pending":
             raise Conflict("Only pending leave requests can be decided", code="leave.request_not_pending")
-        if request["current_approver_id"] and request["current_approver_id"] != ctx.user_id and not await _is_owner(db, ctx):
+        if (
+            request["current_approver_id"]
+            and request["current_approver_id"] != ctx.user_id
+            and not await _is_owner(db, ctx)
+        ):
             raise Forbidden(details={"permission": "leave.approve"})
         row = (
             (

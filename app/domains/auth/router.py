@@ -123,9 +123,10 @@ async def me(ctx: RequestContext = Depends(get_request_context), db: AsyncSessio
                 await db.execute(
                     text("""SELECT u.id,u.email,u.full_name,u.email_verified_at,m.is_owner,
        e.employee_no AS employee_id,e.designation,
-       t.id AS tenant_id,t.name AS tenant_name,t.slug FROM users u
+       t.id AS tenant_id,t.name AS tenant_name,t.slug,p.code AS plan FROM users u
        JOIN tenant_memberships m ON m.user_id=u.id AND m.tenant_id=:tid
        JOIN tenants t ON t.id=m.tenant_id
+       JOIN plans p ON p.id=t.plan_id
        LEFT JOIN employees e ON e.user_id=u.id AND e.tenant_id=m.tenant_id
        WHERE u.id=:uid AND m.status='active'"""),
                     {"tid": ctx.tenant_id, "uid": ctx.user_id},
@@ -145,6 +146,25 @@ async def me(ctx: RequestContext = Depends(get_request_context), db: AsyncSessio
             .scalars()
             .all()
         )
+        from app.core.permissions import widest_scope
+
+        scope_rows = (
+            (
+                await db.execute(
+                    text("""SELECT p.code,r.data_scope FROM user_roles ur
+            JOIN roles r ON r.id=ur.role_id JOIN role_permissions rp ON rp.role_id=r.id
+            JOIN permissions p ON p.id=rp.permission_id
+            WHERE ur.tenant_id=:tid AND ur.user_id=:uid"""),
+                    {"tid": ctx.tenant_id, "uid": ctx.user_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        scopes = {}
+        for item in scope_rows:
+            scopes.setdefault(item["code"], []).append(item["data_scope"])
+        data_scopes = {code: str(widest_scope(values)) for code, values in scopes.items()}
     if row is None:
         raise Unauthorized()
     if row["is_owner"] and "Admin" not in role_names:
@@ -153,7 +173,7 @@ async def me(ctx: RequestContext = Depends(get_request_context), db: AsyncSessio
     if row["is_owner"]:
         role_names = sorted(set(role_names) | {"Admin"})
         permissions.add("dashboard.admin")
-    return {**dict(row), "roles": role_names, "permissions": sorted(permissions)}
+    return {**dict(row), "roles": role_names, "permissions": sorted(permissions), "data_scopes": data_scopes}
 
 
 @router.post("/accept-invite", status_code=204)

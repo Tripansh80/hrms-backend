@@ -51,6 +51,15 @@ async def get_leave_requests(
     return {"items": await service.list_requests(db, ctx, employee_id, status, limit)}
 
 
+@router.get("/approvals")
+async def get_leave_approvals(
+    limit: int = Query(default=100, ge=1, le=100),
+    ctx: RequestContext = Depends(get_request_context),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    return {"items": await service.list_requests(db, ctx, None, "pending", limit, approvals_only=True)}
+
+
 @router.get("/approvers")
 async def get_leave_approvers(
     ctx: RequestContext = Depends(get_request_context),
